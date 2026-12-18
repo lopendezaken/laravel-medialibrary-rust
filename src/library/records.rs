@@ -199,8 +199,8 @@ impl MediaLibrary {
         db::transaction(async |_| {
             let mut seen = BTreeSet::new();
             for (offset, id) in ids.iter().enumerate() {
-                // Read each row under lock, so a conversion that finished since the caller loaded
-                // the media keeps its flag.
+                // Read and write each row under one lock, so a conversion that finishes in between
+                // keeps its flag.
                 let mut media = self
                     .find_for_update(*id)
                     .await?

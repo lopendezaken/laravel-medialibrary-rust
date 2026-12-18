@@ -860,6 +860,22 @@ fn app_with_a_write_during_the_thumb_conversion(root: &Path, library: MediaLibra
                         Some("rename") if media.file_name == "source.png" => {
                             library.rename_media(media.id, "renamed.png").await?;
                         }
+                        Some("manipulate")
+                            if media.attributes["_php_manipulations"]
+                                .get("thumb")
+                                .is_none() =>
+                        {
+                            let id = media.id;
+                            let manipulations = json!({"thumb": {"greyscale": []}}).to_string();
+                            db::query!(
+                                "UPDATE media SET manipulations = {manipulations} WHERE id = {id}"
+                            )
+                            .statement()
+                            .await?;
+                        }
+                        Some("delete") => {
+                            library.delete_media(media.id).await?;
+                        }
                         _ => {}
                     }
                     Ok::<_, laravel::Error>(())
@@ -892,6 +908,7 @@ async fn convert_thumb_during(
     root: &Path,
 ) -> laravel::Result<(MediaLibrary, Application)> {
     copy_fixture(Path::new("tests/fixtures/php-media"), root)?;
+    std::fs::remove_dir_all(root.join("derivatives/1/conversions"))?;
     let library = library();
     let app = app_with_a_write_during_the_thumb_conversion(root, library.clone());
     support::migrate(&app).await;
@@ -971,6 +988,43 @@ async fn a_php_media_renamed_during_a_conversion_is_converted_again_on_retry() -
         assert!(
             root.path()
                 .join("derivatives/1/conversions/renamed-thumb.png")
+                .exists()
+        );
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_conversion_of_a_php_media_given_new_manipulations_meanwhile_is_converted_again()
+-> laravel::Result<()> {
+    let root = tempfile::tempdir()?;
+    let (library, app) = convert_thumb_during("manipulate", root.path()).await?;
+    app.scope(async || {
+        let stale = library.perform_conversion(1, &thumb()).await;
+        assert!(matches!(stale, Err(Error::Conflict(1))), "{stale:?}");
+        assert!(!library.find(1).await?.has_generated_conversion("thumb"));
+
+        library.perform_conversion(1, &thumb()).await?;
+        assert!(library.find(1).await?.has_generated_conversion("thumb"));
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_conversion_of_a_php_media_deleted_meanwhile_leaves_no_file() -> laravel::Result<()> {
+    let root = tempfile::tempdir()?;
+    let (library, app) = convert_thumb_during("delete", root.path()).await?;
+    app.scope(async || {
+        library.perform_conversion(1, &thumb()).await?;
+        assert!(matches!(library.find(1).await, Err(Error::NotFound(1))));
+        assert!(
+            !root
+                .path()
+                .join("derivatives/1/conversions/source-thumb.png")
                 .exists()
         );
         Ok::<_, laravel::Error>(())

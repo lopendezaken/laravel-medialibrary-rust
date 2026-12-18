@@ -213,15 +213,15 @@ impl MediaLibrary {
             .await?;
         // Another conversion or a reorder may have written the row during the image work: apply
         // this conversion to the row as it is now, locked, rather than to the row read above.
-        let written = db::transaction(async |_| {
+        let written = Box::pin(db::transaction(async |_| {
             let Some(mut next) = self.find_for_update(id).await? else {
                 return Ok(Written::Deleted);
             };
             // A rename or new manipulations since the read make this result stale: write
             // nothing, so the retry converts the row as it is now.
-            if next.file_name != media.file_name || next.manipulations != media.manipulations {
+            if !same_source(&next, &media) {
                 return Ok(Written::Stale {
-                    in_use: next.generated_conversions.get(&conversion.name) == Some(&path),
+                    discard: self.owns_stale_output(&next, &media),
                 });
             }
             let mut obsolete: Vec<_> = next
@@ -249,7 +249,7 @@ impl MediaLibrary {
             self.delete_derivatives_after_commit(&next.conversions_disk, obsolete)
                 .await?;
             Ok(Written::Media(Box::new(next)))
-        })
+        }))
         .await?;
         let next = match written {
             Written::Media(next) => *next,
@@ -260,9 +260,8 @@ impl MediaLibrary {
                     .await?;
                 return Ok(());
             }
-            Written::Stale { in_use } => {
-                // A path shared with the row's own conversion stays: the retry overwrites it.
-                if !in_use {
+            Written::Stale { discard } => {
+                if discard {
                     storage::disk(&media.conversions_disk)?
                         .delete(&path)
                         .await?;
@@ -390,12 +389,18 @@ impl MediaLibrary {
         // Apply the images to the row as it is now, locked: a conversion or a reorder may have
         // written it since it was read above.
         let paths: Vec<_> = generated.iter().map(|image| image.path.clone()).collect();
-        let written = db::transaction(async |_| {
+        let written = Box::pin(db::transaction(async |_| {
             let Some(mut next) = self.find_for_update(id).await? else {
-                return Ok(None);
+                return Ok(Written::Deleted);
             };
-            if next.file_name != media.file_name {
-                return Err(Error::Conflict(id).into());
+            // Images of an original or conversion replaced since the read are stale: write
+            // nothing, so the retry generates them from the file as it is now.
+            if !same_source(&next, &media)
+                || source(&next, conversion) != source(&media, conversion)
+            {
+                return Ok(Written::Stale {
+                    discard: self.owns_stale_output(&next, &media),
+                });
             }
             let previous = next
                 .responsive_images
@@ -426,16 +431,22 @@ impl MediaLibrary {
                     .collect(),
             )
             .await?;
-            Ok(Some(next))
-        })
+            Ok(Written::Media(Box::new(next)))
+        }))
         .await?;
-        let Some(next) = written else {
+        let next = match written {
+            Written::Media(next) => *next,
             // The media was deleted while its images were generated.
-            let disk = storage::disk(&media.conversions_disk)?;
-            for path in paths {
-                disk.delete(&path).await?;
+            Written::Deleted => {
+                self.delete_files(&media.conversions_disk, paths).await?;
+                return Ok(());
             }
-            return Ok(());
+            Written::Stale { discard } => {
+                if discard {
+                    self.delete_files(&media.conversions_disk, paths).await?;
+                }
+                return Err(Error::Conflict(id));
+            }
         };
         self.event("media.responsive_images_generated", &next).await
     }
@@ -462,5 +473,40 @@ impl MediaLibrary {
 enum Written {
     Media(Box<Media>),
     Deleted,
-    Stale { in_use: bool },
+    Stale { discard: bool },
+}
+
+/// The file that the responsive images of `conversion` are generated from.
+fn source<'a>(media: &'a Media, conversion: &str) -> Option<&'a String> {
+    if conversion.is_empty() {
+        Some(&media.original_path)
+    } else {
+        media.generated_conversions.get(conversion)
+    }
+}
+
+/// Whether `next` still has the original and manipulations that `read` was converted from.
+fn same_source(next: &Media, read: &Media) -> bool {
+    next.file_name == read.file_name
+        && next.original_path == read.original_path
+        && next.manipulations == read.manipulations
+        // The PHP layout keeps its manipulations here, untranslated.
+        && next.attributes.get("_php_manipulations") == read.attributes.get("_php_manipulations")
+}
+
+impl MediaLibrary {
+    /// Whether the files of a stale conversion of `read` belong to that conversion alone, so it
+    /// can remove them. Native paths are unique per attempt. PHP paths derive from the file name:
+    /// with the name unchanged, a newer conversion writes the same path, so the files stay.
+    fn owns_stale_output(&self, next: &Media, read: &Media) -> bool {
+        !self.repository.uses_php_paths() || next.file_name != read.file_name
+    }
+
+    async fn delete_files(&self, disk: &str, paths: Vec<String>) -> Result<()> {
+        let disk = storage::disk(disk)?;
+        for path in paths {
+            disk.delete(&path).await?;
+        }
+        Ok(())
+    }
 }
