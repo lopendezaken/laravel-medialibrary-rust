@@ -41,6 +41,12 @@ pub trait Repository: Send + Sync {
         false
     }
     fn find(&self, id: i64) -> BoxFuture<'_, Result<Option<Media>>>;
+    /// Like `find`, but locks the row until the surrounding transaction ends, so a writer that
+    /// reads, changes and writes a row inside one transaction cannot lose a concurrent write.
+    /// Defaults to `find` for persistence without row locks.
+    fn find_for_update(&self, id: i64) -> BoxFuture<'_, Result<Option<Media>>> {
+        self.find(id)
+    }
     fn get<'a>(
         &'a self,
         owner: &'a ModelRef,
@@ -87,6 +93,16 @@ impl<M: MediaModel> Repository for ModelRepository<M> {
         Box::pin(async move {
             Ok(M::media_query()
                 .find(id)
+                .await?
+                .map(|row| M::DATA.get(&row).clone()))
+        })
+    }
+    fn find_for_update(&self, id: i64) -> BoxFuture<'_, Result<Option<Media>>> {
+        Box::pin(async move {
+            Ok(M::media_query()
+                .filter(M::META.key.eq(id))
+                .lock_for_update()
+                .first()
                 .await?
                 .map(|row| M::DATA.get(&row).clone()))
         })
